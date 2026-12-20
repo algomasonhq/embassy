@@ -24,10 +24,10 @@ pub(crate) fn locked<R>(f: impl FnOnce(Token) -> R) -> R {
 /// Task is spawned (has a future)
 pub(crate) const STATE_SPAWNED: StateBits = 1 << 0;
 /// Task is in the executor run queue
-#[cfg_attr(feature = "ready-bitmap", allow(dead_code))]
 pub(crate) const STATE_RUN_QUEUED: StateBits = 1 << 1;
 
-/// The state a spawn sets: with `ready-bitmap` the task's bit in its executor's ready word is its run-queued state.
+/// The state a spawn sets: with `ready-bitmap` a task's bit in its executor's ready word is its run-queued state, and
+/// a task without a bit is marked as it is pushed (`State::run_queue`).
 #[cfg(not(feature = "ready-bitmap"))]
 const SPAWNING: StateBits = STATE_SPAWNED | STATE_RUN_QUEUED;
 #[cfg(feature = "ready-bitmap")]
@@ -69,15 +69,22 @@ impl State {
         }
     }
 
-    /// Run the given function: a ready word's bit is set again at no harm, so there is no state to mark.
+    /// Run the given function: a ready word's bit is set again at no harm, and the run queue marks a task without a
+    /// bit itself ([`State::run_queue`]).
     #[cfg(feature = "ready-bitmap")]
     #[inline(always)]
     pub fn run_enqueue(&self, f: impl FnOnce(Token)) {
         locked(f);
     }
 
+    /// Mark the task as run-queued. Return whether it was not.
+    #[cfg(feature = "ready-bitmap")]
+    #[inline(always)]
+    pub fn run_queue(&self) -> bool {
+        self.state.fetch_or(STATE_RUN_QUEUED, Ordering::AcqRel) & STATE_RUN_QUEUED == 0
+    }
+
     /// Unmark the task as run-queued. Return whether the task is spawned.
-    #[cfg(not(feature = "ready-bitmap"))]
     #[inline(always)]
     pub fn run_dequeue(&self) {
         self.state.fetch_and(!STATE_RUN_QUEUED, Ordering::AcqRel);

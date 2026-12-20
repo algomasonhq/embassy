@@ -1,33 +1,49 @@
-//! The run queue as one ready word: each task holds one bit of its executor's word, set by a wake with one
-//! `fetch_or` (`amoor` on RISC-V) and taken by a poll with one `swap` (`amoswap`); a poll finds each task by its
-//! bit's place (`trailing_zeros`, one `ctz` with Zbb). An executor holds as many tasks as the word has bits, 32: one
-//! atomic covers them all on a 32-bit core.
+//! The run queue as one ready word: each of the first 31 tasks an executor holds at once takes one bit of its
+//! executor's word, set by a wake with one `fetch_or` (`amoor` on RISC-V) and taken by a poll with one `swap`
+//! (`amoswap`); a poll finds each task by its bit's place (`trailing_zeros`, one `ctz` with Zbb). The word is the bits
+//! one atomic covers on a 32-bit core.
+//!
+//! A task spawned while every task bit is held rides a stack linked through its own header instead, as embassy's run
+//! queue does for every task: its wake marks its state run-queued and pushes it, and a push onto the empty stack sets
+//! the word's top bit, which a poll finds as it finds a task's and takes the stack whole for. An executor therefore
+//! holds every task the build's pools hold, each bringing its own link, and a poll of the word's tasks looks at the
+//! stack only when the top bit says it holds any.
 
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use super::{TaskHeader, TaskRef};
 
-/// The tasks an executor holds: the bits of its ready word.
+/// The ready word's places: its bits.
 const PLACES: usize = 32;
+/// The word's top bit, set while the stack holds woken tasks; the rest are tasks'.
+const STACK: u32 = 1 << (PLACES - 1);
 
-/// A task's bit in its executor's ready word, given when the task is spawned.
+/// A task's place in its executor's run queue, given when the task is spawned.
 pub(crate) struct RunQueueItem {
+    /// The task's bit in the ready word, 0 for a task on the stack.
     bit: AtomicU32,
+    /// The task after this one on the stack.
+    next: AtomicPtr<TaskHeader>,
 }
 
 impl RunQueueItem {
     pub const fn new() -> Self {
-        Self { bit: AtomicU32::new(0) }
+        Self {
+            bit: AtomicU32::new(0),
+            next: AtomicPtr::new(ptr::null_mut()),
+        }
     }
 }
 
 pub(crate) struct RunQueue {
-    /// The tasks to poll, a bit each.
+    /// The tasks to poll, a bit each, and [`STACK`].
     ready: AtomicU32,
-    /// The bits held by spawned tasks.
+    /// The woken tasks without a bit, the last woken first.
+    stack: AtomicPtr<TaskHeader>,
+    /// The bits held by spawned tasks, and [`STACK`], which no task takes.
     held: AtomicU32,
-    /// The task holding each bit.
+    /// The task holding each bit, none at [`STACK`]'s.
     tasks: [AtomicPtr<TaskHeader>; PLACES],
 }
 
@@ -35,51 +51,85 @@ impl RunQueue {
     pub const fn new() -> Self {
         Self {
             ready: AtomicU32::new(0),
-            held: AtomicU32::new(0),
+            stack: AtomicPtr::new(ptr::null_mut()),
+            held: AtomicU32::new(STACK),
             tasks: [const { AtomicPtr::new(ptr::null_mut()) }; PLACES],
         }
     }
 
-    /// Gives `task` a free bit, before its first wake.
-    ///
-    /// # Panics
-    ///
-    /// When every bit is held: an executor holds 32 tasks.
+    /// Gives `task` a free bit, or none when every bit is held, before its first wake.
     pub(crate) fn admit(&self, task: TaskRef) {
+        let item = &task.header().run_queue_item;
+        let mut held = self.held.load(Ordering::Relaxed);
         let bit = loop {
-            let free = !self.held.load(Ordering::Relaxed);
-            assert!(free != 0, "an executor holds 32 tasks, the bits of its ready word");
+            let free = !held;
+            if free == 0 {
+                break 0;
+            }
             let bit = free & free.wrapping_neg();
-            if self.held.fetch_or(bit, Ordering::Acquire) & bit == 0 {
+            held = self.held.fetch_or(bit, Ordering::Acquire);
+            if held & bit == 0 {
+                self.tasks[bit.trailing_zeros() as usize].store(task.as_ptr().cast_mut(), Ordering::Relaxed);
                 break bit;
             }
         };
-        self.tasks[bit.trailing_zeros() as usize].store(task.as_ptr().cast_mut(), Ordering::Relaxed);
-        task.header().run_queue_item.bit.store(bit, Ordering::Relaxed);
+        item.bit.store(bit, Ordering::Relaxed);
     }
 
     /// Frees `task`'s bit, once its future is dropped. A late wake of the task sets the bit again: the poll finds no
     /// task there, or polls the next task given the bit once, which a future allows.
     pub(crate) fn release(&self, task: TaskRef) {
         let bit = task.header().run_queue_item.bit.load(Ordering::Relaxed);
-        self.tasks[bit.trailing_zeros() as usize].store(ptr::null_mut(), Ordering::Relaxed);
-        self.held.fetch_and(!bit, Ordering::Release);
+        if bit != 0 {
+            self.tasks[bit.trailing_zeros() as usize].store(ptr::null_mut(), Ordering::Relaxed);
+            self.held.fetch_and(!bit, Ordering::Release);
+        }
     }
 
-    /// Sets `task`'s bit. Returns whether the word was clear, so the executor needs a pend: a wake that finds it
-    /// set comes after one that found it clear and pended, and before the poll that takes both.
+    /// Sets `task`'s bit, or pushes it on the stack when it has none and is not on it, setting [`STACK`] when the
+    /// stack was empty. Returns whether the word was clear, so the executor needs a pend: a wake that finds it set
+    /// comes after one that found it clear and pended, and before the poll that takes both.
     ///
     /// # Safety
     ///
     /// `task` is or was spawned on this executor.
     #[inline(always)]
     pub(crate) unsafe fn enqueue(&self, task: TaskRef, _tok: super::state::Token) -> bool {
+        let header = task.header();
+        let bit = header.run_queue_item.bit.load(Ordering::Relaxed);
+        if bit == 0 {
+            return self.push(task);
+        }
         // Release: the task's admission and whatever the waker wrote before the wake reach the poll that takes it.
-        let bit = task.header().run_queue_item.bit.load(Ordering::Relaxed);
         self.ready.fetch_or(bit, Ordering::Release) == 0
     }
 
-    /// Whether the ready word has a bit set, without taking it.
+    /// Pushes `task`, which has no bit, unless it is on the stack, as [`RunQueue::enqueue`]. Inline, so a wake stays
+    /// a leaf call with no registers to save for it.
+    #[inline(always)]
+    fn push(&self, task: TaskRef) -> bool {
+        let header = task.header();
+        if !header.state.run_queue() {
+            return false;
+        }
+        let mut head = self.stack.load(Ordering::Relaxed);
+        loop {
+            header.run_queue_item.next.store(head, Ordering::Relaxed);
+            match self.stack.compare_exchange_weak(
+                head,
+                task.as_ptr().cast_mut(),
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                // The push that found the stack empty sets the word's top bit after it: a poll that takes the bit takes
+                // the stack after, and finds the task.
+                Ok(_) => return head.is_null() && self.ready.fetch_or(STACK, Ordering::Release) == 0,
+                Err(now) => head = now,
+            }
+        }
+    }
+
+    /// Whether a task is ready, without taking it.
     #[inline(always)]
     pub(crate) fn any(&self) -> bool {
         self.ready.load(Ordering::Relaxed) != 0
@@ -91,20 +141,39 @@ impl RunQueue {
         self.ready.swap(0, Ordering::Acquire)
     }
 
-    /// Calls `on_task` for the task of each bit of `ready`, lowest first. Tasks woken meanwhile are left in the word
-    /// for the next take.
+    /// Calls `on_task` for each task on the stack when `ready` holds [`STACK`], then for the task of each other bit
+    /// of `ready`, lowest first. Tasks woken meanwhile are left for the next take.
     #[inline(always)]
     pub(crate) fn dequeue(&self, mut ready: u32, on_task: impl Fn(TaskRef)) {
+        if ready & STACK != 0 {
+            self.dequeue_stack(&on_task);
+        }
         while ready != 0 {
             let place = ready.trailing_zeros() as usize & (PLACES - 1);
             ready &= ready - 1;
+            // An empty place is [`STACK`]'s, or a late wake of a task that has ended.
             if let Some(ptr) = NonNull::new(self.tasks[place].load(Ordering::Relaxed)) {
                 on_task(TaskRef { ptr });
             }
         }
     }
 
-    /// Takes the ready word and calls `on_task` for each of its tasks.
+    /// Takes the stack and calls `on_task` for each of its tasks.
+    #[cold]
+    #[inline(never)]
+    fn dequeue_stack(&self, on_task: &impl Fn(TaskRef)) {
+        let mut next = self.stack.swap(ptr::null_mut(), Ordering::Acquire);
+        while let Some(ptr) = NonNull::new(next) {
+            let task = TaskRef { ptr };
+            let header = task.header();
+            // Read before the poll, which may push the task again.
+            next = header.run_queue_item.next.load(Ordering::Relaxed);
+            header.state.run_dequeue();
+            on_task(task);
+        }
+    }
+
+    /// Takes the ready word and the stack and calls `on_task` for each of their tasks.
     #[inline(always)]
     pub(crate) fn dequeue_all(&self, on_task: impl Fn(TaskRef)) {
         self.dequeue(self.take(), on_task)

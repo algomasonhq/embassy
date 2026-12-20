@@ -180,6 +180,9 @@ metadata-name = ["embassy-executor-macros/metadata-name"]
 executor-thread = []
 ## Enable the interrupt-mode executor (available in Cortex-M only)
 executor-interrupt = []
+## Call `_embassy_executor_task_end(task: TaskRef)`, which the firmware defines, on the task's executor as each
+## task's future ends, before its storage can be spawned again.
+task-end-hook = []
 ## Enable tracing hooks
 trace = ["_any_trace"]
 ## Enable support for rtos-trace framework
@@ -194,8 +197,9 @@ scheduler-deadline = []
 scheduler-priority = []
 
 ## Keep each executor's run queue as one ready word, a bit a task: a wake is one `fetch_or`, a poll's take one
-## `swap`, each task found by its bit's place. An executor holds 32 tasks. Not with `scheduler-priority` or
-## `scheduler-deadline`, which sort a linked run queue.
+## `swap`, each task found by its bit's place. The tasks past the word's 31 task bits (its top bit marks the stack) ride a stack
+## linked through their own headers, so an executor holds every task the pools hold. Not with `scheduler-priority`
+## or `scheduler-deadline`, which sort a linked run queue.
 ready-bitmap = []
 
 ## Enable the embassy_time_driver dependency.

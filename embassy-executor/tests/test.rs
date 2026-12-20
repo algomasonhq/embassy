@@ -172,6 +172,55 @@ fn executor_task_self_wake_twice() {
 }
 
 #[test]
+fn executor_holds_every_task_of_its_pools() {
+    use embassy_sync::waitqueue::AtomicWaker;
+
+    const TASKS: usize = 70;
+
+    #[task(pool_size = TASKS)]
+    async fn waiter(trace: Trace, waker: &'static AtomicWaker) {
+        let mut woken = false;
+        poll_fn(|cx| {
+            if woken {
+                trace.push("woken");
+                Poll::Ready(())
+            } else {
+                trace.push("waiting");
+                woken = true;
+                waker.register(cx.waker());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    let wakers: &'static [AtomicWaker] = Box::leak((0..TASKS).map(|_| AtomicWaker::new()).collect());
+    let (executor, trace) = setup();
+    for waker in wakers {
+        executor.spawner().spawn(waiter(trace.clone(), waker).unwrap());
+    }
+    unsafe { executor.poll() };
+    let waiting = trace.get().iter().filter(|e| **e == "waiting").count();
+    assert_eq!(waiting, TASKS, "every spawned task is polled");
+
+    // The last tasks spawned, then the first: each is polled once more.
+    for waker in wakers.iter().rev() {
+        waker.wake();
+    }
+    unsafe { executor.poll() };
+    let woken = trace.get().iter().filter(|e| **e == "woken").count();
+    assert_eq!(woken, TASKS, "every woken task is polled");
+
+    // Every task has ended: the pool's tasks spawn again.
+    for waker in wakers {
+        executor.spawner().spawn(waiter(trace.clone(), waker).unwrap());
+    }
+    unsafe { executor.poll() };
+    let waiting = trace.get().iter().filter(|e| **e == "waiting").count();
+    assert_eq!(waiting, 2 * TASKS, "every task spawned again is polled");
+}
+
+#[test]
 fn waking_after_completion_does_not_poll() {
     use embassy_sync::waitqueue::AtomicWaker;
 

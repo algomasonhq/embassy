@@ -212,6 +212,13 @@ pub struct TaskStorage<F: Future + 'static> {
     future: UninitCell<F>, // Valid if STATE_SPAWNED
 }
 
+#[cfg(feature = "task-end-hook")]
+unsafe extern "Rust" {
+    /// Called on the task's executor as each task's future ends, before the task is marked not spawned: the firmware
+    /// drops what it keeps of the task (its timer queue item, for one) before the storage can be spawned again.
+    fn _embassy_executor_task_end(task: TaskRef);
+}
+
 unsafe fn poll_exited(_p: TaskRef) {
     // Nothing to do, the task is already !SPAWNED and dequeued.
 }
@@ -277,6 +284,10 @@ impl<F: Future + 'static> TaskStorage<F> {
                 // Free the task's bit of its executor's ready word, before it can be spawned again.
                 #[cfg(feature = "ready-bitmap")]
                 (*this.raw.executor.load(Ordering::Relaxed)).run_queue.release(p);
+
+                // Tell the firmware the task has ended, while its storage cannot yet be spawned again.
+                #[cfg(feature = "task-end-hook")]
+                _embassy_executor_task_end(p);
 
                 // We replace the poll_fn with a despawn function, so that the task is cleaned up
                 // when the executor polls it next.
@@ -609,8 +620,8 @@ impl Executor {
         self.inner.run_queue.take()
     }
 
-    /// Whether a task is ready, without taking the ready word: a thread executor's loop that found the word clear
-    /// checks it again with interrupts held pending, and sleeps only when it is still clear.
+    /// Whether a task is ready, without taking it: a thread executor's loop that found nothing to poll checks again
+    /// with interrupts held pending, and sleeps only when nothing is still.
     #[cfg(feature = "ready-bitmap")]
     #[inline(always)]
     pub fn has_ready(&self) -> bool {

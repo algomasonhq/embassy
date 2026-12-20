@@ -193,6 +193,11 @@ scheduler-deadline = []
 ## Enable "Highest Priority First" Scheduler. Adds some overhead.
 scheduler-priority = []
 
+## Keep each executor's run queue as one ready word, a bit a task: a wake is one `fetch_or`, a poll's take one
+## `swap`, each task found by its bit's place. An executor holds 32 tasks. Not with `scheduler-priority` or
+## `scheduler-deadline`, which sort a linked run queue.
+ready-bitmap = []
+
 ## Enable the embassy_time_driver dependency.
 ## This can unlock extra APIs, for example for the `scheduler-deadline`
 embassy-time-driver = ["dep:embassy-time-driver"]

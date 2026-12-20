@@ -7,6 +7,7 @@
 //! Using this module requires respecting subtle safety contracts. If you can, prefer using the safe
 //! [executor wrappers](crate::Executor) and the [`embassy_executor::task`](embassy_executor_macros::task) macro, which are fully safe.
 
+#[cfg_attr(feature = "ready-bitmap", path = "run_queue_bitmap.rs")]
 mod run_queue;
 
 #[cfg_attr(all(cortex_m, target_has_atomic = "32"), path = "state_atomics_arm.rs")]
@@ -19,6 +20,11 @@ mod run_queue;
     path = "state_critical_section.rs"
 )]
 mod state;
+
+#[cfg(all(feature = "ready-bitmap", any(cortex_m, not(any(target_has_atomic = "8", target_has_atomic = "32")))))]
+compile_error!("`ready-bitmap` keeps the run state in `state_atomics.rs`: a core with atomics, not Cortex-M");
+#[cfg(all(feature = "ready-bitmap", any(feature = "scheduler-priority", feature = "scheduler-deadline")))]
+compile_error!("`ready-bitmap` polls by bit order: the schedulers sort a linked run queue");
 
 #[cfg(feature = "_any_trace")]
 pub mod trace;
@@ -169,6 +175,15 @@ impl TaskRef {
         self.ptr.as_ptr()
     }
 
+    /// The task of a pointer [`Waker::data`] gave for its waker.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is the data of a waker this executor made ([`task_from_waker`] accepts it).
+    pub unsafe fn from_waker_data(ptr: *const ()) -> Self {
+        Self::from_ptr(ptr.cast())
+    }
+
     /// Returns the task ID.
     /// This can be used in combination with rtos-trace to match task names with IDs
     pub fn id(&self) -> u32 {
@@ -258,6 +273,10 @@ impl<F: Future + 'static> TaskStorage<F> {
                 // As the future has finished and this function will not be called
                 // again, we can safely drop the future here.
                 this.future.drop_in_place();
+
+                // Free the task's bit of its executor's ready word, before it can be spawned again.
+                #[cfg(feature = "ready-bitmap")]
+                (*this.raw.executor.load(Ordering::Relaxed)).run_queue.release(p);
 
                 // We replace the poll_fn with a despawn function, so that the task is cleaned up
                 // when the executor polls it next.
@@ -457,6 +476,9 @@ impl SyncExecutor {
         #[cfg(feature = "_any_trace")]
         trace::task_new(self, &task);
 
+        #[cfg(feature = "ready-bitmap")]
+        self.run_queue.admit(task);
+
         state::locked(|l| {
             self.enqueue(task, l);
         })
@@ -578,6 +600,34 @@ impl Executor {
     /// no `poll()` already running.
     pub unsafe fn poll(&'static self) {
         self.inner.poll()
+    }
+
+    /// Takes the ready word, leaving it clear: the tasks [`Executor::poll_ready`] polls, none when it is 0.
+    #[cfg(feature = "ready-bitmap")]
+    #[inline(always)]
+    pub fn take_ready(&self) -> u32 {
+        self.inner.run_queue.take()
+    }
+
+    /// Whether a task is ready, without taking the ready word: a thread executor's loop that found the word clear
+    /// checks it again with interrupts held pending, and sleeps only when it is still clear.
+    #[cfg(feature = "ready-bitmap")]
+    #[inline(always)]
+    pub fn has_ready(&self) -> bool {
+        self.inner.run_queue.any()
+    }
+
+    /// Polls the tasks of `ready`, a word [`Executor::take_ready`] took.
+    ///
+    /// # Safety
+    ///
+    /// As [`Executor::poll`].
+    #[cfg(feature = "ready-bitmap")]
+    #[inline(always)]
+    pub unsafe fn poll_ready(&'static self, ready: u32) {
+        self.inner
+            .run_queue
+            .dequeue(ready, |p| p.header().poll_fn.get().unwrap_unchecked()(p));
     }
 
     /// Get a spawner that spawns tasks in this executor.

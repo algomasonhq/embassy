@@ -658,6 +658,7 @@ impl Executor {
 /// Wake a task by `TaskRef`.
 ///
 /// You can obtain a `TaskRef` from a `Waker` using [`task_from_waker`].
+#[cfg_attr(feature = "fido-hot", unsafe(link_section = ".fido_hot.embassy_executor"))]
 pub fn wake_task(task: TaskRef) {
     let header = task.header();
     header.state.run_enqueue(|l| {

@@ -4,14 +4,17 @@ use super::{TaskHeader, TaskRef, wake_task};
 
 static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, drop);
 
+#[cfg_attr(feature = "fido-hot", unsafe(link_section = ".fido_hot.embassy_executor"))]
 unsafe fn clone(p: *const ()) -> RawWaker {
     RawWaker::new(p, &VTABLE)
 }
 
+#[cfg_attr(feature = "fido-hot", unsafe(link_section = ".fido_hot.embassy_executor"))]
 unsafe fn wake(p: *const ()) {
     wake_task(TaskRef::from_ptr(p as *const TaskHeader))
 }
 
+#[cfg_attr(feature = "fido-hot", unsafe(link_section = ".fido_hot.embassy_executor"))]
 unsafe fn drop(_: *const ()) {
     // nop
 }

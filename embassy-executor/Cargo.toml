@@ -183,6 +183,9 @@ executor-interrupt = []
 ## Call `_embassy_executor_task_end(task: TaskRef)`, which the firmware defines, on the task's executor as each
 ## task's future ends, before its storage can be spawned again.
 task-end-hook = []
+## Place the wake path's functions (the waker's, `wake_task`, the stack's take) in `.fido_hot.embassy_executor`, which
+## Fido's image (an ELF one) keeps in L2MEM beside the lanes that poll.
+fido-hot = []
 ## Enable tracing hooks
 trace = ["_any_trace"]
 ## Enable support for rtos-trace framework

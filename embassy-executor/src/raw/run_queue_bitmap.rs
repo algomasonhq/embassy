@@ -141,27 +141,31 @@ impl RunQueue {
         self.ready.swap(0, Ordering::Acquire)
     }
 
-    /// Calls `on_task` for each task on the stack when `ready` holds [`STACK`], then for the task of each other bit
-    /// of `ready`, lowest first. Tasks woken meanwhile are left for the next take.
+    /// Calls `on_task` for the task of each bit of `ready`, lowest first, and for each task on the stack when `ready`
+    /// holds [`STACK`], its highest. Tasks woken meanwhile are left for the next take.
     #[inline(always)]
     pub(crate) fn dequeue(&self, mut ready: u32, on_task: impl Fn(TaskRef)) {
-        if ready & STACK != 0 {
-            self.dequeue_stack(&on_task);
-        }
         while ready != 0 {
             let place = ready.trailing_zeros() as usize & (PLACES - 1);
             ready &= ready - 1;
-            // An empty place is [`STACK`]'s, or a late wake of a task that has ended.
-            if let Some(ptr) = NonNull::new(self.tasks[place].load(Ordering::Relaxed)) {
-                on_task(TaskRef { ptr });
+            match NonNull::new(self.tasks[place].load(Ordering::Relaxed)) {
+                Some(ptr) => on_task(TaskRef { ptr }),
+                // [`STACK`]'s place holds no task, so the stack is looked at on the empty place's path, which the
+                // word's own tasks never take: a late wake of a task that has ended is its only other user.
+                None => self.dequeue_empty(place, &on_task),
             }
         }
     }
 
-    /// Takes the stack and calls `on_task` for each of its tasks.
+    /// Takes the stack and calls `on_task` for each of its tasks, when `place` is [`STACK`]'s: out of the poll's loop,
+    /// which then keeps no register for the place's number.
     #[cold]
     #[inline(never)]
-    fn dequeue_stack(&self, on_task: &impl Fn(TaskRef)) {
+    #[cfg_attr(feature = "fido-hot", unsafe(link_section = ".fido_hot.embassy_executor"))]
+    fn dequeue_empty(&self, place: usize, on_task: &impl Fn(TaskRef)) {
+        if place != PLACES - 1 {
+            return;
+        }
         let mut next = self.stack.swap(ptr::null_mut(), Ordering::Acquire);
         while let Some(ptr) = NonNull::new(next) {
             let task = TaskRef { ptr };

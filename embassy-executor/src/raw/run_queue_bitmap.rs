@@ -1,13 +1,17 @@
-//! The run queue as one ready word: each of the first 31 tasks an executor holds at once takes one bit of its
+//! The run queue as one ready word: each of the first 30 tasks an executor holds at once takes one bit of its
 //! executor's word, set by a wake with one `fetch_or` (`amoor` on RISC-V) and taken by a poll with one `swap`
 //! (`amoswap`); a poll finds each task by its bit's place (`trailing_zeros`, one `ctz` with Zbb). The word is the bits
-//! one atomic covers on a 32-bit core.
+//! one atomic covers on a 32-bit core, and it is the executor's first word ([`super::Executor::ready_word`]).
 //!
 //! A task spawned while every task bit is held rides a stack linked through its own header instead, as embassy's run
 //! queue does for every task: its wake marks its state run-queued and pushes it, and a push onto the empty stack sets
-//! the word's top bit, which a poll finds as it finds a task's and takes the stack whole for. An executor therefore
-//! holds every task the build's pools hold, each bringing its own link, and a poll of the word's tasks looks at the
-//! stack only when the top bit says it holds any.
+//! the word's [`STACK`] bit, which a poll finds as it finds a task's and takes the stack whole for. An executor
+//! therefore holds every task the build's pools hold, each bringing its own link, and a poll of the word's tasks looks
+//! at the stack only when that bit says it holds any.
+//!
+//! The word's top bit, [`OWNER`], is no task's: the executor's owner sets it for work of its own beside the tasks
+//! (an operating system's threads waiting below them), so the one `swap` that takes the tasks takes that work too, and
+//! the one load that says whether anything is ready says it for both. A poll given the bit passes over it.
 
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
@@ -16,8 +20,10 @@ use super::{TaskHeader, TaskRef};
 
 /// The ready word's places: its bits.
 const PLACES: usize = 32;
-/// The word's top bit, set while the stack holds woken tasks; the rest are tasks'.
-const STACK: u32 = 1 << (PLACES - 1);
+/// The word's top bit, the owner's own ([`super::Executor::ready_word`]), which no task takes.
+pub const OWNER: u32 = 1 << (PLACES - 1);
+/// The bit set while the stack holds woken tasks, below [`OWNER`]; the rest are tasks'.
+const STACK: u32 = 1 << (PLACES - 2);
 
 /// A task's place in its executor's run queue, given when the task is spawned.
 pub(crate) struct RunQueueItem {
@@ -36,14 +42,16 @@ impl RunQueueItem {
     }
 }
 
+/// `repr(C)`, the ready word first: the executor's first word ([`super::Executor::ready_word`]).
+#[repr(C)]
 pub(crate) struct RunQueue {
-    /// The tasks to poll, a bit each, and [`STACK`].
+    /// The tasks to poll, a bit each, [`STACK`] and [`OWNER`].
     ready: AtomicU32,
     /// The woken tasks without a bit, the last woken first.
     stack: AtomicPtr<TaskHeader>,
-    /// The bits held by spawned tasks, and [`STACK`], which no task takes.
+    /// The bits held by spawned tasks, and [`STACK`] and [`OWNER`], which no task takes.
     held: AtomicU32,
-    /// The task holding each bit, none at [`STACK`]'s.
+    /// The task holding each bit, none at [`STACK`]'s or [`OWNER`]'s.
     tasks: [AtomicPtr<TaskHeader>; PLACES],
 }
 
@@ -52,7 +60,7 @@ impl RunQueue {
         Self {
             ready: AtomicU32::new(0),
             stack: AtomicPtr::new(ptr::null_mut()),
-            held: AtomicU32::new(STACK),
+            held: AtomicU32::new(STACK | OWNER),
             tasks: [const { AtomicPtr::new(ptr::null_mut()) }; PLACES],
         }
     }
@@ -129,6 +137,12 @@ impl RunQueue {
         }
     }
 
+    /// The ready word itself.
+    #[inline(always)]
+    pub(crate) fn ready(&self) -> &AtomicU32 {
+        &self.ready
+    }
+
     /// Whether a task is ready, without taking it.
     #[inline(always)]
     pub(crate) fn any(&self) -> bool {
@@ -150,8 +164,9 @@ impl RunQueue {
             ready &= ready - 1;
             match NonNull::new(self.tasks[place].load(Ordering::Relaxed)) {
                 Some(ptr) => on_task(TaskRef { ptr }),
-                // [`STACK`]'s place holds no task, so the stack is looked at on the empty place's path, which the
-                // word's own tasks never take: a late wake of a task that has ended is its only other user.
+                // [`STACK`]'s and [`OWNER`]'s places hold no task, so the stack is looked at on the empty place's path,
+                // which the word's own tasks never take: the owner's bit and a late wake of a task that has ended are its
+                // only other users.
                 None => self.dequeue_empty(place, &on_task),
             }
         }
@@ -163,7 +178,7 @@ impl RunQueue {
     #[inline(never)]
     #[cfg_attr(feature = "fido-hot", unsafe(link_section = ".fido_hot.embassy_executor"))]
     fn dequeue_empty(&self, place: usize, on_task: &impl Fn(TaskRef)) {
-        if place != PLACES - 1 {
+        if place != STACK.trailing_zeros() as usize {
             return;
         }
         let mut next = self.stack.swap(ptr::null_mut(), Ordering::Acquire);

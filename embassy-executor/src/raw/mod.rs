@@ -52,6 +52,9 @@ use embassy_executor_timer_queue::TimerQueueItem;
 use portable_atomic::AtomicPtr;
 
 use self::run_queue::{RunQueue, RunQueueItem};
+/// The ready word's bit its executor's owner sets for work of its own beside the tasks ([`Executor::ready_word`]).
+#[cfg(feature = "ready-bitmap")]
+pub use self::run_queue::OWNER;
 use self::state::State;
 use self::util::{SyncUnsafeCell, UninitCell};
 pub use self::waker::task_from_waker;
@@ -450,6 +453,8 @@ impl Pender {
     }
 }
 
+/// `repr(C)`, the run queue first: with `ready-bitmap` the ready word is the executor's first word.
+#[repr(C)]
 pub(crate) struct SyncExecutor {
     run_queue: RunQueue,
     pender: Pender,
@@ -626,6 +631,16 @@ impl Executor {
     #[inline(always)]
     pub fn has_ready(&self) -> bool {
         self.inner.run_queue.any()
+    }
+
+    /// The ready word: a bit for each task ready to poll, and [`OWNER`], which the executor's owner sets for work of
+    /// its own (with one `fetch_or`) so that the take and the look of [`Executor::take_ready`] and
+    /// [`Executor::has_ready`] cover it too; [`Executor::poll_ready`] passes over it. It is the executor's first word
+    /// (`repr(C)` throughout), so code that knows where an executor lies finds its word with no load.
+    #[cfg(feature = "ready-bitmap")]
+    #[inline(always)]
+    pub fn ready_word(&self) -> &core::sync::atomic::AtomicU32 {
+        self.inner.run_queue.ready()
     }
 
     /// Polls the tasks of `ready`, a word [`Executor::take_ready`] took.

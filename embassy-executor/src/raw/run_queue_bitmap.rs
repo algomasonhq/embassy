@@ -11,9 +11,8 @@
 //!
 //! The word's top bit, [`OWNER`], is no task's: the executor's owner sets it for work of its own beside the tasks
 //! (an operating system's threads waiting below them), so the one `swap` that takes the tasks takes that work too, and
-//! the one load that says whether anything is ready says it for both. A poll given the bit passes over it. The owner sets
-//! it with no pend, so a wake decides its pend on the tasks' bits alone: one that finds only the owner's bit set still
-//! pends, since no wake before it did.
+//! the one load that says whether anything is ready says it for both. A poll given the bit passes over it. The owner
+//! sets it only together with a pend of its own (its doorbell), so a wake that finds it set needs none, as for a task's.
 
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
@@ -97,9 +96,8 @@ impl RunQueue {
     }
 
     /// Sets `task`'s bit, or pushes it on the stack when it has none and is not on it, setting [`STACK`] when the
-    /// stack was empty. Returns whether the word held no task's bit, so the executor needs a pend: a wake that finds one
-    /// comes after one that found none and pended, and before the poll that takes both. [`OWNER`] is set with no pend,
-    /// so it counts for nothing here.
+    /// stack was empty. Returns whether the word was clear, so the executor needs a pend: a wake that finds it set
+    /// comes after one that found it clear and pended, and before the poll that takes both.
     ///
     /// # Safety
     ///
@@ -112,7 +110,7 @@ impl RunQueue {
             return self.push(task);
         }
         // Release: the task's admission and whatever the waker wrote before the wake reach the poll that takes it.
-        self.ready.fetch_or(bit, Ordering::Release) & !OWNER == 0
+        self.ready.fetch_or(bit, Ordering::Release) == 0
     }
 
     /// Pushes `task`, which has no bit, unless it is on the stack, as [`RunQueue::enqueue`]. Inline, so a wake stays
@@ -134,7 +132,7 @@ impl RunQueue {
             ) {
                 // The push that found the stack empty sets the word's top bit after it: a poll that takes the bit takes
                 // the stack after, and finds the task.
-                Ok(_) => return head.is_null() && self.ready.fetch_or(STACK, Ordering::Release) & !OWNER == 0,
+                Ok(_) => return head.is_null() && self.ready.fetch_or(STACK, Ordering::Release) == 0,
                 Err(now) => head = now,
             }
         }

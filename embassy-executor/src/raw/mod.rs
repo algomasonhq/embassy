@@ -24,9 +24,15 @@ mod shared;
 )]
 mod state;
 
-#[cfg(all(feature = "ready-bitmap", any(cortex_m, not(any(target_has_atomic = "8", target_has_atomic = "32")))))]
+#[cfg(all(
+    feature = "ready-bitmap",
+    any(cortex_m, not(any(target_has_atomic = "8", target_has_atomic = "32")))
+))]
 compile_error!("`ready-bitmap` keeps the run state in `state_atomics.rs`: a core with atomics, not Cortex-M");
-#[cfg(all(feature = "ready-bitmap", any(feature = "scheduler-priority", feature = "scheduler-deadline")))]
+#[cfg(all(
+    feature = "ready-bitmap",
+    any(feature = "scheduler-priority", feature = "scheduler-deadline")
+))]
 compile_error!("`ready-bitmap` polls by bit order: the schedulers sort a linked run queue");
 
 #[cfg(feature = "_any_trace")]
@@ -54,10 +60,10 @@ use embassy_executor_timer_queue::TimerQueueItem;
 #[cfg(feature = "platform-avr")]
 use portable_atomic::AtomicPtr;
 
-use self::run_queue::{RunQueue, RunQueueItem};
 /// The ready word's bit its executor's owner sets for work of its own beside the tasks ([`Executor::ready_word`]).
 #[cfg(feature = "ready-bitmap")]
 pub use self::run_queue::OWNER;
+use self::run_queue::{RunQueue, RunQueueItem};
 #[cfg(feature = "shared-ready")]
 pub use self::shared::{SharedExecutor, SharedToken, Taken};
 use self::state::State;
@@ -477,6 +483,8 @@ impl Pender {
         unsafe extern "Rust" {
             fn __shared_pender(context: *mut (), bit: u32);
         }
+        // The pender looks at the cores after the bit is set: the wake that is no shared task's pays for no such order.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         unsafe { __shared_pender(self.0, bit) };
     }
 }

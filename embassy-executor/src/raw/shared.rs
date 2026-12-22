@@ -5,7 +5,7 @@
 //!
 //! A place is the task's bit and its urgency: the lowest goes first.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::{Pender, SyncExecutor};
 
@@ -18,7 +18,8 @@ const READY: u32 = (1 << PLACES) - 1;
 /// futures are `Send`: a task goes on wherever its next poll is.
 ///
 /// A wake that finds its task neither ready nor running calls `__shared_pender(context, bit)`, which the firmware
-/// defines: it finds a core for the task. The wake's `fetch_or` is `AcqRel`.
+/// defines: it finds a core for the task. Its reads come after the task's bit is
+/// set.
 #[repr(C)]
 pub struct SharedExecutor {
     inner: SyncExecutor,
@@ -39,7 +40,74 @@ pub struct Taken {
     left: u32,
 }
 
+/// Clears the running bit of ready bit `done`, 0 for none, in the word `at`, and moves one free place of `among` from
+/// ready to running, the lowest, or the first after `last` if `IN_TURN`; its bit, 0 for none, and the free places it
+/// was chosen from.
+#[cfg(not(all(target_arch = "riscv32", target_feature = "zbb")))]
+#[inline(always)]
+fn exchange<const IN_TURN: bool>(at: &AtomicU32, done: u32, among: u32, last: u32) -> (u32, u32) {
+    let mut was = at.load(Ordering::Relaxed);
+    loop {
+        let word = was & !(done << PLACES);
+        let free = word & !(word >> PLACES) & among & READY;
+        let bit = chosen::<IN_TURN>(free, last);
+        // Acquire: what the task's last poll and its waker wrote. Release: what this core's poll of `done` wrote.
+        match at.compare_exchange_weak(was, word ^ (bit | bit << PLACES), Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return (bit, free),
+            Err(now) => was = now,
+        }
+    }
+}
+
+/// As above, the choice made between one `lr.w` and its `sc.w`: a compare and exchange loads the word once more, and
+/// on the ESP32-P4 that takes 5 to 7 cycles more.
+#[cfg(all(target_arch = "riscv32", target_feature = "zbb"))]
+#[inline(always)]
+fn exchange<const IN_TURN: bool>(at: &AtomicU32, done: u32, among: u32, last: u32) -> (u32, u32) {
+    let (bit, free): (u32, u32);
+    macro_rules! exchange {
+        ($from:literal, $($after_last:literal),*; $($operands:tt)*) => {
+            // SAFETY: one `lr.w` and `sc.w` pair on a live word.
+            unsafe {
+                core::arch::asm!(
+                    "2:",
+                    "lr.w.aq {word}, ({at})",
+                    "andn {word}, {word}, {done}",
+                    "srli {free}, {word}, 16",
+                    "andn {free}, {word}, {free}",
+                    "and {free}, {free}, {among}",
+                    $($after_last,)*
+                    concat!("neg {next}, ", $from),
+                    concat!("and {bit}, {next}, ", $from),
+                    // One place from ready to running: the bit taken from the low half, put in the high one.
+                    "slli {next}, {bit}, 16",
+                    "sub {next}, {next}, {bit}",
+                    "add {next}, {word}, {next}",
+                    "sc.w.rl {next}, {next}, ({at})",
+                    "bnez {next}, 2b",
+                    at = in(reg) at.as_ptr(),
+                    done = in(reg) done << PLACES,
+                    among = in(reg) among & READY,
+                    word = out(reg) _,
+                    next = out(reg) _,
+                    free = out(reg) free,
+                    bit = out(reg) bit,
+                    $($operands)*
+                    options(nostack),
+                )
+            }
+        };
+    }
+    if IN_TURN {
+        exchange!("{bit}", "mv {bit}, {free}", "and {next}, {free}, {after}", "beqz {next}, 3f", "mv {bit}, {next}", "3:"; after = in(reg) !1 << last,);
+    } else {
+        exchange!("{free}",;);
+    }
+    (bit, free)
+}
+
 /// The lowest bit of `free`, of those above place `last` before any other; 0 for none.
+#[cfg(not(all(target_arch = "riscv32", target_feature = "zbb")))]
 #[inline(always)]
 fn chosen<const IN_TURN: bool>(free: u32, last: u32) -> u32 {
     let after = free & (!1 << last);
@@ -64,7 +132,9 @@ impl SharedExecutor {
         let task = token.0.raw_task;
         core::mem::forget(token);
         assert!(place < PLACES, "place {} is none of the {}", place, PLACES);
-        self.inner.run_queue.admit_at(task, place, 1 << place | 1 << (place + PLACES));
+        self.inner
+            .run_queue
+            .admit_at(task, place, 1 << place | 1 << (place + PLACES));
         // SAFETY: the task is fresh, and at home here.
         unsafe { self.inner.spawn_admitted(task) };
     }
@@ -97,19 +167,12 @@ impl SharedExecutor {
     /// Lets go of the task of ready bit `done`, 0 for none, and takes one, in one exchange of the word.
     #[inline(always)]
     fn exchange<const IN_TURN: bool>(&'static self, done: u32, among: u32, last: u32) -> Option<Taken> {
-        let at = self.inner.run_queue.ready();
-        let mut was = at.load(Ordering::Relaxed);
-        let (bit, free) = loop {
-            let word = was & !(done << PLACES);
-            let free = word & !(word >> PLACES) & among & READY;
-            let bit = chosen::<IN_TURN>(free, last);
-            // Acquire: what the task's last poll and its waker wrote. Release: what this core's poll of `done` wrote.
-            match at.compare_exchange_weak(was, word ^ (bit | bit << PLACES), Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => break (bit, free),
-                Err(now) => was = now,
-            }
-        };
-        (bit != 0).then_some(Taken { of: self, bit, left: free ^ bit })
+        let (bit, free) = exchange::<IN_TURN>(self.inner.run_queue.ready(), done, among, last);
+        (bit != 0).then_some(Taken {
+            of: self,
+            bit,
+            left: free ^ bit,
+        })
     }
 }
 

@@ -161,9 +161,12 @@ impl RunQueue {
         // Release: the task's admission and whatever the waker wrote before the wake reach the poll that takes it.
         #[cfg(not(feature = "shared-ready"))]
         return self.ready.fetch_or(bit, Ordering::Release) == 0;
-        // Acquire too: a shared pender looks at the cores after the bit is set.
+        // Loaded ahead of the exchange, behind which it would wait for it.
         #[cfg(feature = "shared-ready")]
-        return self.ready.fetch_or(bit, Ordering::AcqRel) & header.run_queue_item.asked.load(Ordering::Relaxed) == 0;
+        {
+            let asked = header.run_queue_item.asked.load(Ordering::Relaxed);
+            self.ready.fetch_or(bit, Ordering::Release) & asked == 0
+        }
     }
 
     /// Pushes `task`, which has no bit, unless it is on the stack, as [`RunQueue::enqueue`]. Inline, so a wake stays
@@ -177,12 +180,10 @@ impl RunQueue {
         let mut head = self.stack.load(Ordering::Relaxed);
         loop {
             header.run_queue_item.next.store(head, Ordering::Relaxed);
-            match self.stack.compare_exchange_weak(
-                head,
-                task.as_ptr().cast_mut(),
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
+            match self
+                .stack
+                .compare_exchange_weak(head, task.as_ptr().cast_mut(), Ordering::Release, Ordering::Relaxed)
+            {
                 // The push that found the stack empty sets the word's top bit after it: a poll that takes the bit takes
                 // the stack after, and finds the task.
                 Ok(_) => return head.is_null() && self.ready.fetch_or(STACK, Ordering::Release) == 0,

@@ -152,7 +152,10 @@ impl Spawner {
                     .unwrap_unchecked()
             };
             #[cfg(feature = "shared-ready")]
-            assert!(!executor.is_shared(), "a shared task's executor has no spawner of one core's");
+            assert!(
+                !executor.is_shared(),
+                "a shared task's executor has no spawner of one core's"
+            );
             let executor = unsafe { raw::Executor::wrap(executor) };
             Poll::Ready(Self::new(executor))
         })
@@ -216,7 +219,10 @@ impl SendSpawner {
                     .unwrap_unchecked()
             };
             #[cfg(feature = "shared-ready")]
-            assert!(!executor.is_shared(), "a shared task's executor has no spawner of one core's");
+            assert!(
+                !executor.is_shared(),
+                "a shared task's executor has no spawner of one core's"
+            );
             Poll::Ready(Self::new(executor))
         })
     }

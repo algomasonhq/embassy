@@ -16,6 +16,9 @@ struct Args {
     /// Use this to override the `embassy_executor` crate path. Defaults to `::embassy_executor`.
     #[darling(default)]
     embassy_executor: Option<syn::Expr>,
+    /// The task runs on whichever core takes it (`raw::SharedExecutor`), so its future is `Send`.
+    #[darling(default)]
+    shared: bool,
 }
 
 pub fn run(args: TokenStream, item: TokenStream) -> TokenStream {
@@ -41,6 +44,7 @@ pub fn run(args: TokenStream, item: TokenStream) -> TokenStream {
             Args::default()
         }
     };
+    let shared = args.shared;
 
     let pool_size = args.pool_size.unwrap_or(Expr::Lit(ExprLit {
         attrs: vec![],
@@ -187,7 +191,9 @@ pub fn run(args: TokenStream, item: TokenStream) -> TokenStream {
         }
     };
 
-    let spawn = if returns_impl_trait {
+    let spawn = if shared {
+        quote!(_spawn_shared)
+    } else if returns_impl_trait {
         quote!(spawn)
     } else {
         quote!(_spawn_async_fn)
@@ -231,10 +237,20 @@ pub fn run(args: TokenStream, item: TokenStream) -> TokenStream {
 
     let task_outer_attrs = &f.attrs;
 
+    let (token, dummy_token) = if shared {
+        let token = quote!(#embassy_executor::raw::SharedToken);
+        (token.clone(), token)
+    } else {
+        (
+            quote!(#embassy_executor::SpawnToken<impl Sized>),
+            quote!(#embassy_executor::SpawnToken<()>),
+        )
+    };
+
     if !errors.is_empty() {
         task_outer_body = quote! {
             #![allow(unused_variables, unreachable_code)]
-            let _x: ::core::result::Result<#embassy_executor::SpawnToken<()>, #embassy_executor::SpawnError> = ::core::todo!();
+            let _x: ::core::result::Result<#dummy_token, #embassy_executor::SpawnError> = ::core::todo!();
             _x
         };
     }
@@ -248,7 +264,7 @@ pub fn run(args: TokenStream, item: TokenStream) -> TokenStream {
         #task_inner
 
         #(#task_outer_attrs)*
-        #visibility #unsafety fn #task_ident #generics (#fargs) -> ::core::result::Result<#embassy_executor::SpawnToken<impl Sized>, #embassy_executor::SpawnError> #where_clause{
+        #visibility #unsafety fn #task_ident #generics (#fargs) -> ::core::result::Result<#token, #embassy_executor::SpawnError> #where_clause{
             #task_outer_body
         }
 

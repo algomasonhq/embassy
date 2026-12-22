@@ -30,6 +30,10 @@ const STACK: u32 = 1 << (PLACES - 2);
 pub(crate) struct RunQueueItem {
     /// The task's bit in the ready word, 0 for a task on the stack.
     bit: AtomicU32,
+    /// The bits which, set as a wake sets the task's own, say a pend was made for it already: every bit in an executor
+    /// of one core's, the task's ready and running ones in a shared one.
+    #[cfg(feature = "shared-ready")]
+    asked: AtomicU32,
     /// The task after this one on the stack.
     next: AtomicPtr<TaskHeader>,
 }
@@ -38,8 +42,16 @@ impl RunQueueItem {
     pub const fn new() -> Self {
         Self {
             bit: AtomicU32::new(0),
+            #[cfg(feature = "shared-ready")]
+            asked: AtomicU32::new(!0),
             next: AtomicPtr::new(ptr::null_mut()),
         }
+    }
+
+    /// The task's ready bit, when it is a shared one.
+    #[cfg(feature = "shared-ready")]
+    pub(crate) fn shared_bit(&self) -> Option<u32> {
+        (self.asked.load(Ordering::Relaxed) != !0).then(|| self.bit.load(Ordering::Relaxed))
     }
 }
 
@@ -66,6 +78,40 @@ impl RunQueue {
         }
     }
 
+    /// A run queue of shared tasks ([`super::SharedExecutor`]): its `held` lacks [`OWNER`], which tells it apart.
+    #[cfg(feature = "shared-ready")]
+    pub const fn new_shared() -> Self {
+        let mut queue = Self::new();
+        queue.held = AtomicU32::new(0);
+        queue
+    }
+
+    /// Whether both cores take from it.
+    #[cfg(feature = "shared-ready")]
+    pub(crate) fn is_shared(&self) -> bool {
+        self.held.load(Ordering::Relaxed) & OWNER == 0
+    }
+
+    /// Gives `task` the bit of `place` in a shared queue, before its first wake; `asked` is [`RunQueueItem::asked`].
+    #[cfg(feature = "shared-ready")]
+    pub(crate) fn admit_at(&self, task: TaskRef, place: u32, asked: u32) {
+        let bit = 1 << place;
+        let held = self.held.fetch_or(bit, Ordering::Acquire);
+        assert!(held & bit == 0, "place {} is held", place);
+        self.tasks[place as usize].store(task.as_ptr().cast_mut(), Ordering::Relaxed);
+        let item = &task.header().run_queue_item;
+        item.asked.store(asked, Ordering::Relaxed);
+        item.bit.store(bit, Ordering::Relaxed);
+    }
+
+    /// The task at `place`.
+    #[cfg(feature = "shared-ready")]
+    #[inline(always)]
+    pub(crate) fn task_at(&self, place: u32) -> Option<TaskRef> {
+        let place = place as usize & (PLACES - 1);
+        NonNull::new(self.tasks[place].load(Ordering::Relaxed)).map(|ptr| TaskRef { ptr })
+    }
+
     /// Gives `task` a free bit, or none when every bit is held, before its first wake.
     pub(crate) fn admit(&self, task: TaskRef) {
         let item = &task.header().run_queue_item;
@@ -82,6 +128,8 @@ impl RunQueue {
                 break bit;
             }
         };
+        #[cfg(feature = "shared-ready")]
+        item.asked.store(!0, Ordering::Relaxed);
         item.bit.store(bit, Ordering::Relaxed);
     }
 
@@ -97,7 +145,8 @@ impl RunQueue {
 
     /// Sets `task`'s bit, or pushes it on the stack when it has none and is not on it, setting [`STACK`] when the
     /// stack was empty. Returns whether the word was clear, so the executor needs a pend: a wake that finds it set
-    /// comes after one that found it clear and pended, and before the poll that takes both.
+    /// comes after one that found it clear and pended, and before the poll that takes both. In a shared queue, whether the
+    /// task was neither ready nor running.
     ///
     /// # Safety
     ///
@@ -110,7 +159,11 @@ impl RunQueue {
             return self.push(task);
         }
         // Release: the task's admission and whatever the waker wrote before the wake reach the poll that takes it.
-        self.ready.fetch_or(bit, Ordering::Release) == 0
+        #[cfg(not(feature = "shared-ready"))]
+        return self.ready.fetch_or(bit, Ordering::Release) == 0;
+        // Acquire too: a shared pender looks at the cores after the bit is set.
+        #[cfg(feature = "shared-ready")]
+        return self.ready.fetch_or(bit, Ordering::AcqRel) & header.run_queue_item.asked.load(Ordering::Relaxed) == 0;
     }
 
     /// Pushes `task`, which has no bit, unless it is on the stack, as [`RunQueue::enqueue`]. Inline, so a wake stays

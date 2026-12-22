@@ -10,6 +10,9 @@
 #[cfg_attr(feature = "ready-bitmap", path = "run_queue_bitmap.rs")]
 mod run_queue;
 
+#[cfg(feature = "shared-ready")]
+mod shared;
+
 #[cfg_attr(all(cortex_m, target_has_atomic = "32"), path = "state_atomics_arm.rs")]
 #[cfg_attr(
     all(not(cortex_m), any(target_has_atomic = "8", target_has_atomic = "32")),
@@ -55,6 +58,8 @@ use self::run_queue::{RunQueue, RunQueueItem};
 /// The ready word's bit its executor's owner sets for work of its own beside the tasks ([`Executor::ready_word`]).
 #[cfg(feature = "ready-bitmap")]
 pub use self::run_queue::OWNER;
+#[cfg(feature = "shared-ready")]
+pub use self::shared::{SharedExecutor, SharedToken, Taken};
 use self::state::State;
 use self::util::{SyncUnsafeCell, UninitCell};
 pub use self::waker::task_from_waker;
@@ -436,6 +441,20 @@ impl<F: Future + 'static, const N: usize> TaskPool<F, N> {
         // See the comment in AvailableTask::__initialize_async_fn for explanation.
         self.spawn_impl::<FutFn>(future)
     }
+
+    /// Like spawn(), for a task any core may poll: what its future holds across an `await` goes with it, so the future
+    /// itself is `Send`, not its arguments alone.
+    ///
+    /// Not covered by semver guarantees. DO NOT call this directly. Intended to be used
+    /// by the Embassy macros ONLY.
+    #[doc(hidden)]
+    #[cfg(feature = "shared-ready")]
+    pub fn _spawn_shared(&'static self, future: impl FnOnce() -> F) -> Result<SharedToken, SpawnError>
+    where
+        F: Send,
+    {
+        self.spawn_impl::<()>(future).map(SharedToken)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -450,6 +469,15 @@ impl Pender {
             fn __pender(context: *mut ());
         }
         unsafe { __pender(self.0) };
+    }
+
+    /// Asks for a core for the shared task of ready bit `bit`.
+    #[cfg(feature = "shared-ready")]
+    fn pend_shared(self, bit: u32) {
+        unsafe extern "Rust" {
+            fn __shared_pender(context: *mut (), bit: u32);
+        }
+        unsafe { __shared_pender(self.0, bit) };
     }
 }
 
@@ -468,6 +496,33 @@ impl SyncExecutor {
         }
     }
 
+    #[cfg(feature = "shared-ready")]
+    pub(crate) fn new_shared(pender: Pender) -> Self {
+        Self {
+            run_queue: RunQueue::new_shared(),
+            pender,
+        }
+    }
+
+    /// Polls the shared task at `place`, if one is.
+    ///
+    /// # Safety
+    ///
+    /// The caller has taken the place ([`Taken`]).
+    #[cfg(feature = "shared-ready")]
+    #[inline(always)]
+    unsafe fn poll_place(&self, place: u32) {
+        if let Some(task) = self.run_queue.task_at(place) {
+            task.header().poll_fn.get().unwrap_unchecked()(task);
+        }
+    }
+
+    /// Whether both cores take its tasks.
+    #[cfg(feature = "shared-ready")]
+    pub(crate) fn is_shared(&self) -> bool {
+        self.run_queue.is_shared()
+    }
+
     /// Enqueue a task in the task queue
     ///
     /// # Safety
@@ -480,20 +535,29 @@ impl SyncExecutor {
         trace::task_ready_begin(self, &task);
 
         if self.run_queue.enqueue(task, l) {
+            #[cfg(feature = "shared-ready")]
+            if let Some(bit) = task.header().run_queue_item.shared_bit() {
+                return self.pender.pend_shared(bit);
+            }
             self.pender.pend();
         }
     }
 
     pub(super) unsafe fn spawn(&'static self, task: TaskRef) {
+        #[cfg(feature = "ready-bitmap")]
+        self.run_queue.admit(task);
+
+        self.spawn_admitted(task)
+    }
+
+    /// [`SyncExecutor::spawn`] of a task the run queue has a place for.
+    unsafe fn spawn_admitted(&'static self, task: TaskRef) {
         task.header()
             .executor
             .store((self as *const Self).cast_mut(), Ordering::Relaxed);
 
         #[cfg(feature = "_any_trace")]
         trace::task_new(self, &task);
-
-        #[cfg(feature = "ready-bitmap")]
-        self.run_queue.admit(task);
 
         state::locked(|l| {
             self.enqueue(task, l);

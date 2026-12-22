@@ -34,5 +34,13 @@ fn ui() {
     t.compile_fail("tests/ui/where_clause.rs");
     t.compile_fail("tests/ui/unsafe_op_in_unsafe_task.rs");
 
+    #[cfg(feature = "shared-ready")]
+    {
+        t.compile_fail("tests/ui/shared_rc_across_await.rs");
+        t.compile_fail("tests/ui/shared_on_one_core.rs");
+    }
+
+    // Links, and defines no `__shared_pender`.
+    #[cfg(not(feature = "shared-ready"))]
     t.pass("tests/ui/task_safety_attribute.rs");
 }

@@ -17,6 +17,12 @@ fn __pender(context: *mut ()) {
     }
 }
 
+#[cfg(feature = "shared-ready")]
+#[unsafe(export_name = "__shared_pender")]
+fn __shared_pender(_: *mut (), _: u32) {
+    unreachable!("no task here is shared")
+}
+
 #[derive(Clone)]
 struct Trace {
     trace: Arc<Mutex<Vec<&'static str>>>,

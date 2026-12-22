@@ -205,6 +205,11 @@ scheduler-priority = []
 ## or `scheduler-deadline`, which sort a linked run queue.
 ready-bitmap = []
 
+## The executor whose tasks every core takes from (`raw::SharedExecutor`, `#[task(shared)]`): 16 places, their ready and
+## running bits in one word, let go and taken in one exchange. The firmware defines `__shared_pender(context, bit)`,
+## which finds a core for a task woken while it is neither ready nor running.
+shared-ready = ["ready-bitmap"]
+
 ## Enable the embassy_time_driver dependency.
 ## This can unlock extra APIs, for example for the `scheduler-deadline`
 embassy-time-driver = ["dep:embassy-time-driver"]

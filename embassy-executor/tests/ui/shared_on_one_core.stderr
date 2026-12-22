@@ -1,0 +1,18 @@
+error[E0308]: mismatched types
+ --> tests/ui/shared_on_one_core.rs:9:23
+  |
+5 | #[embassy_executor::task]
+  | ------------------------- the found opaque type
+...
+9 |     executor.spawn(0, of_one_core().unwrap());
+  |              -----    ^^^^^^^^^^^^^^^^^^^^^^ expected `SharedToken`, found `SpawnToken<impl Sized>`
+  |              |
+  |              arguments to this method are incorrect
+  |
+  = note: expected struct `SharedToken`
+             found struct `SpawnToken<impl Sized>`
+note: method defined here
+ --> src/raw/shared.rs
+  |
+  |     pub fn spawn(&'static self, place: u32, token: SharedToken) {
+  |            ^^^^^
